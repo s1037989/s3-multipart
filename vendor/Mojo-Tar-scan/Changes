@@ -1,0 +1,8 @@
+Revision history for perl distribution Mojo-Tar
+
+Unreleased
+ - Add scan and the member event for seekable archives.
+ - Resolve GNU and pax long names, link targets and extended sizes.
+
+0.01 2023-03-14T18:32:25
+ - Started project

@@ -1,0 +1,16 @@
+65cd85bfe475d066e9186f7a8cc636070985b30b0ebb1cde8681cf062c2e15fc  Class-Method-Modifiers-2.15.tar.gz
+769a60c4f1a16fb2daf00a9a8197eb48ea1c93873865f6c6408c76a0fc09deef  Mojo-UserAgent-Role-AWSSignature4-0.01.tar.gz
+44e03b811aae4f3de13917e5459619df1f58a6d0a76bac34593da5e80b91259c  Mojolicious-9.55.tar.gz
+4618ec524618c104dc28a8cc86af129a00cad282aea7f4c75060ba05d4c8f4d7  Role-Tiny-2.002005.tar.gz
+32ce2d52abb73b6e6648050231aa41de5b2d52ae1e16e661260b5e7a4e1aa6e0  Mojo-Tar-scan/Changes
+3d99fbb13e5389c150bd61c4999d9075c9aad0ada25190e61d790e7c90c70411  Mojo-Tar-scan/MANIFEST
+f1ec78f32225c6e8c6d6593c8b6fe56cb58f75cacd639d8625ac820b5b9063e0  Mojo-Tar-scan/META.json
+ed2a6126a3ddbdecbf154277f371bade1d890136e56ad4896bff7c361230ef62  Mojo-Tar-scan/META.yml
+010bcc3073294adf532f5e9eaeeaf4019129c1bdd786fcb48ff95fab79d0d991  Mojo-Tar-scan/Makefile.PL
+14e3902f0dce97c7b7752e6272887be4e8879550e02a7bf2ace656356c317cb8  Mojo-Tar-scan/lib/Mojo/Tar.pm
+771c16c72a4c6c64e43bcd324694b592b3be5f40bae8352917752435b9260eee  Mojo-Tar-scan/lib/Mojo/Tar/File.pm
+c2a67349a26f119b2d3f1de94dbbe18a4f103e5a5c8b65bade3eeaf5ca5e824a  Mojo-Tar-scan/t/00-project.t
+da883744c3367ea4c0d796cc76ade450a49aae0574b14402456e4a72e045f1e9  Mojo-Tar-scan/t/example.tar
+3e4b2ddb4d4b13881a5e96e2ed473338d0bf8bf5ab683d9adec9d42dd1802e39  Mojo-Tar-scan/t/header.t
+746bd3ba13427959e29dd4cd3c2c77f6fe6880d196b6485794b59ef802f67625  Mojo-Tar-scan/t/scan.t
+d2b72ca8bd6e413c1ea059e3fe9f2306ee6044f7953ab958042d6b9e5c81d103  Mojo-Tar-scan/t/tar.t

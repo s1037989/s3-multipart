@@ -1,0 +1,197 @@
+#!/usr/bin/env perl
+use FindBin;
+use lib "$FindBin::Bin/../vendor/Mojo-Tar-scan/lib", "$FindBin::Bin/../lib",
+  "$FindBin::Bin/../local/lib";
+use Mojo::Base -strict, -signatures;
+use Config;
+use Digest::SHA    qw(sha256_hex);
+use File::Basename qw(basename);
+use Encode         qw(decode encode FB_CROAK LEAVE_SRC);
+use Fcntl          qw(:flock);
+use File::Path     qw(make_path);
+use Getopt::Long   qw(GetOptions);
+use Mojo::JSON     qw(encode_json);
+use Mojo::IOLoop;
+use Mojo::IOLoop::TLS;
+use Mojo::Promise;
+use TarToS3::Index;
+use TarToS3::Progress;
+use TarToS3::Reader;
+use TarToS3::Upload;
+
+sub usage ($status) {
+  print <<'HELP';
+Usage
+  s3-multipart [options] FILE [FILE ...] s3://BUCKET/optional-prefix/
+  s3-multipart [options] --tar ARCHIVE.tar s3://BUCKET/optional-prefix/
+  s3-multipart --index-only ARCHIVE.tar
+
+Options
+  --region REGION       AWS_REGION, AWS_DEFAULT_REGION, then us-east-1
+  --endpoint URL        path-style endpoint (HTTPS, or HTTP loopback for tests)
+  --concurrency N       concurrent files (default 5)
+  --part-mib N          5..5120 MiB per part (default 64)
+  --retries N           extra attempts for transient GET/HEAD/PUT failures (default 4)
+  --state-dir DIR       local hash cache (default .s3-state)
+  --tar                 read members of one uncompressed tar archive
+  --trace-head          log each HEAD attempt and result, disable animated progress
+  --no-progress         disable ANSI refresh, still print final member lines
+  --index-only          output newline-delimited JSON index without contacting S3
+  --help                show these options
+
+Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, plus AWS_SESSION_TOKEN if needed.
+Keep inputs unchanged and use a dedicated destination prefix. Existing keys are skipped.
+HELP
+  exit $status;
+}
+
+$| = 1;
+binmode STDERR, ':encoding(UTF-8)';
+umask 0077;
+local $SIG{PIPE} = 'IGNORE';
+my ($region, $endpoint, $dir, $tar_mode, $plain, $trace_head, $index, $help);
+my ($n, $mib, $retries) = (5, 64, 4);
+GetOptions(
+  'region=s'      => \$region,
+  'endpoint=s'    => \$endpoint,
+  'concurrency=i' => \$n,
+  'part-mib=i'    => \$mib,
+  'retries=i'     => \$retries,
+  'state-dir=s'   => \$dir,
+  'tar'           => \$tar_mode,
+  'trace-head'    => \$trace_head,
+  'no-progress'   => \$plain,
+  'index-only'    => \$index,
+  'help'          => \$help
+) or usage(2);
+usage(0)      if $help;
+$tar_mode = 1 if $index;
+usage(2) unless $index ? (@ARGV == 1 || @ARGV == 2) : ($tar_mode ? @ARGV == 2 : @ARGV >= 2);
+die "Requires a 64-bit Perl with native fork\n" if $Config{ivsize} < 8 || !$Config{d_fork};
+die "Invalid concurrency, part size or retry count\n"
+  unless $n >= 1 && $n <= 128 && $mib >= 5 && $mib <= 5120 && $retries >= 0 && $retries <= 10;
+my $dest    = @ARGV > 1 ? pop @ARGV : undef;
+my $archive = $ARGV[0];
+my ($prefix, $s3, $lock) = ('');
+
+if (defined $dest) {
+  my $uri = decode('UTF-8', $dest, FB_CROAK | LEAVE_SRC);
+  my ($bucket, $rest) = $uri =~ m{\As3://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])(?:/(.*))?\z}
+    or die "Expected s3://bucket/prefix/\n";
+  $prefix = $rest // '';
+  $prefix .= '/' if length($prefix) && $prefix !~ m{/$};
+  die "Unsafe prefix\n" if $prefix =~ m{(?:\A|/)\.{0,2}/|[\x00-\x1f\x7f]};
+  $region //= $ENV{AWS_REGION} // $ENV{AWS_DEFAULT_REGION} // 'us-east-1';
+  die "Invalid region\n" unless $region =~ /\A[a-z0-9-]+\z/;
+  my $suffix = $region =~ /^cn-/ ? 'amazonaws.com.cn' : 'amazonaws.com';
+  my $base   = "https://$bucket.s3.$region.$suffix";
+
+  if (defined $endpoint) {
+    die "Endpoint must be an HTTPS origin or local test server\n"
+      unless $endpoint
+      =~ m{\A(?:https://[A-Za-z0-9.-]+|http://(?:127\.0\.0\.1|localhost))(?::[0-9]+)?/?\z};
+    $endpoint =~ s!/$!!;
+    $base = "$endpoint/$bucket";
+  }
+  elsif ($bucket =~ /\./) { $base = "https://s3.$region.$suffix/$bucket" }
+  die "HTTPS requires IO::Socket::SSL and Net::SSLeay\n"
+    if !$index && $base =~ /^https:/ && !Mojo::IOLoop::TLS->can_tls;
+  my $config = {
+    region        => $region,
+    access_key    => $ENV{AWS_ACCESS_KEY_ID}     // $ENV{AWS_ACCESS_KEY},
+    secret_key    => $ENV{AWS_SECRET_ACCESS_KEY} // $ENV{AWS_SECRET_KEY},
+    session_token => $ENV{AWS_SESSION_TOKEN}
+  };
+  die "Missing AWS credentials\n"
+    unless $index || (length($config->{access_key}) && length($config->{secret_key}));
+  $s3 = TarToS3::S3->new(
+    base       => $base,
+    config     => $config,
+    retries    => $retries,
+    trace_head => $trace_head
+  );
+}
+
+my (@workers, @members, @inputs);
+my $progress = TarToS3::Progress->new;
+$progress->live(0) if $plain || $trace_head;
+my $status  = 1;
+my $stopped = 0;
+local $SIG{INT} = local $SIG{TERM} = sub { $stopped = 1 };
+my $signal = Mojo::IOLoop->recurring(
+  0.1 => sub ($loop) {
+    return unless $stopped;
+    $loop->stop;
+  }
+);
+my $count = 0;
+
+sub files_p () {
+  my %seen;
+  for my $file (@ARGV) {
+    die "Expected a regular file: $file\n" unless -f $file;
+    my $name = decode('UTF-8', scalar basename($file), FB_CROAK | LEAVE_SRC);
+    my $key  = $prefix . $name;
+    die "Invalid object name\n"
+      if $key =~ /[\x00-\x1f\x7f]/ || length(encode('UTF-8', $key)) > 1024;
+    die "Duplicate key $key\n" if $seen{$key}++;
+    open my $fh, '<:raw', $file or die "Open $file: $!\n";
+    my $id   = TarToS3::Index::identity($fh);
+    my $size = -s $fh;
+    push @members,
+      {
+      input  => scalar @inputs,
+      header => $count++,
+      offset => 0,
+      key    => $key,
+      size   => $size,
+      source => sha256_hex("$id:0:$size")
+      };
+    push @inputs, {path => $file, id => $id};
+  }
+  return Mojo::Promise->resolve(undef);
+}
+
+my $reading = !$tar_mode ? files_p() : TarToS3::Index::scan_p(
+  $archive, $prefix,
+  sub ($entry) {
+    ++$count;
+    if ($index) { print encode_json($entry), "\n" or die "Index output: $!\n" }
+    elsif (defined $entry->{key}) { push @members, $entry }
+  }
+);
+my $job = $reading->then(sub ($id) {
+  return 0                                    if $index || !@members;
+  push @inputs, {path => $archive, id => $id} if $tar_mode;
+  printf STDERR "Indexed %d members, uploading %d files\n", $count, scalar(@members);
+  $dir //= '.s3-state';
+  make_path($dir, {mode => 0700}) unless -d $dir;
+  open $lock, '>>', "$dir/lock" or die "Open lock: $!\n";
+  flock($lock, LOCK_EX | LOCK_NB) or die "State directory already in use\n";
+  $n = @members if $n > @members;
+  push @workers, TarToS3::Reader->spawn(\@inputs, $dir, \@workers) for 1 .. $n;
+  $progress->start;
+  my $app = TarToS3::Upload->new(s3 => $s3, part_bytes => $mib * 1048576, progress => $progress);
+  return $app->run_p(\@members, \@workers);
+})->then(sub ($failed) {
+  $status = $failed ? 1 : 0;
+  unless ($index) {
+    my $skipped = grep { $_->{status} eq 'skipped' } @members;
+    my $done    = @members - $skipped - $failed;
+    warn "uploaded=$done skipped=$skipped failed=$failed\n";
+  }
+  warn "Rerun the same command to resume.\n" if $failed;
+})->catch(sub ($error) {
+  warn "$error\n";
+});
+$job->then(sub (@) { Mojo::IOLoop->stop });
+Mojo::IOLoop->start;
+Mojo::IOLoop->remove($signal);
+$progress->stop;
+for my $worker (@workers) {
+  $worker->close;
+  kill 'TERM', $worker->{pid} if $stopped;
+}
+waitpid($_->{pid}, 0) for @workers;
+if ($stopped) { warn "Interrupted. Rerun the same command to resume.\n"; exit 130 }
+exit $status;
